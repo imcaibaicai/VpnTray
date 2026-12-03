@@ -27,6 +27,7 @@ namespace VpnTray
         private FrontDoor _front;
 
         private string _lastError = "";
+        private bool _lastFailureFatal;
         private int _tooManyErrors;
 
         private static readonly Regex Ansi = new Regex(@"\x1B\[[0-9;]*[A-Za-z]", RegexOptions.Compiled);
@@ -34,6 +35,8 @@ namespace VpnTray
 
         public ConnState State { get; private set; }
         public string LastError { get { return _lastError; } }
+        /// <summary>上一次失败是不是"配置错误"（内核缺失/路径非法）。这类失败重试永远不会成功。</summary>
+        public bool LastFailureFatal { get { return _lastFailureFatal; } }
         public TimeSpan Uptime { get { return _uptime.Elapsed; } }
         public int Port { get { return _port; } }
         /// <summary>内核真正监听的内部端口（只给前门用，不对外）。</summary>
@@ -51,18 +54,34 @@ namespace VpnTray
 
         public void Start(AppSettings s)
         {
+            StartAt(s, AppSettings.AppDir);
+        }
+
+        /// <summary>appDir 只有自检会显式传入（用来模拟"程序目录里没有内核"），正常流程走 Start(s)。</summary>
+        internal void StartAt(AppSettings s, string appDir)
+        {
             Stop(resetState: false);
             _userStopped = false;
             _connectedRaised = false;
             _lastError = "";
+            _lastFailureFatal = false;
             _port = s.BindPort;
             _corePort = FindFreePort(_port + 1);
 
-            if (!File.Exists(s.PipelinePath))
+            // 内核不再只认 settings 里那一行：显式配置 → 程序目录 → 子目录 → 上级 → 数据目录 → PATH
+            KernelResolution kernel = KernelLocator.Resolve(s, appDir);
+            if (!kernel.Found)
             {
-                Fail("找不到内核程序：" + s.PipelinePath);
+                // 详细原因与三条出路进日志，主界面大字下面只留一句短话
+                string[] guidance = KernelLocator.Guidance(s);
+                for (int i = 0; i < guidance.Length; i++) Emit("[GUI] " + guidance[i], LogKind.Warn);
+                Fail("缺少内核程序（pipeline.exe）", true);
                 return;
             }
+            if (!kernel.Explicit)
+                Emit("[GUI] 内核已定位：" + kernel.Path + "（来源：" + kernel.SourceText + "）", LogKind.Info);
+
+            string corePath = kernel.Path;
 
             // 先起前门：端口冲突要在这里就失败，不能等内核跑起来才发现
             FrontDoor door = new FrontDoor(_port, "127.0.0.1", _corePort);
@@ -77,7 +96,7 @@ namespace VpnTray
             _front = door;
 
             ProcessStartInfo psi = new ProcessStartInfo();
-            psi.FileName = s.PipelinePath;
+            psi.FileName = corePath;
             psi.Arguments = s.BuildArguments(_corePort);
             psi.UseShellExecute = false;
             psi.CreateNoWindow = true;
@@ -85,7 +104,9 @@ namespace VpnTray
             psi.RedirectStandardOutput = true;
             psi.StandardErrorEncoding = new UTF8Encoding(false);
             psi.StandardOutputEncoding = new UTF8Encoding(false);
-            psi.WorkingDirectory = Path.GetDirectoryName(s.PipelinePath);
+            string workDir = "";
+            try { workDir = Path.GetDirectoryName(corePath); } catch { }
+            if (!string.IsNullOrEmpty(workDir)) psi.WorkingDirectory = workDir;
             // 密码走环境变量，不进命令行（命令行会被其他进程看到）
             psi.EnvironmentVariables["SHIEP_PIPELINE_PASSWORD"] = s.Password;
 
@@ -140,7 +161,14 @@ namespace VpnTray
 
         private void Fail(string message)
         {
+            Fail(message, false);
+        }
+
+        /// <summary>fatal=配置错误（内核缺失/路径非法）：重试不可能成功，调用方据此不排重连。</summary>
+        private void Fail(string message, bool fatal)
+        {
             _lastError = message;
+            _lastFailureFatal = fatal;
             _poll.Stop();
             Emit("[GUI] " + message, LogKind.Err);
             SetState(ConnState.Error, message);

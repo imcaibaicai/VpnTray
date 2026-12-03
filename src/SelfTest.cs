@@ -188,10 +188,15 @@ namespace VpnTray
             catch (Exception ex) { Check("开机自启写入/删除", false, ex.Message); }
 
             // 7. 内核文件与版本
+            //    没装真实内核的机器上这条不成立：自检不联网、不下载，因此标 [SKIP] 而不是判红，
+            //    与内核定位/下载相关的用例改用临时空文件构造（见 10、11）。
             try
             {
-                string p = Path.Combine(AppSettings.AppDir, "pipeline.exe");
-                Check("内核文件存在", File.Exists(p), p + " " + (File.Exists(p) ? new FileInfo(p).Length + " 字节" : ""));
+                string p = Path.Combine(AppSettings.AppDir, KernelLocator.ExeName);
+                if (File.Exists(p))
+                    Check("内核文件存在", true, p + " " + new FileInfo(p).Length + " 字节");
+                else
+                    Say("[SKIP] 内核文件存在 → 本机程序目录没有真实 pipeline.exe；自检不联网，内核相关用例用临时空文件构造");
             }
             catch (Exception ex) { Check("内核文件存在", false, ex.Message); }
 
@@ -270,8 +275,92 @@ namespace VpnTray
                 if (fake != null) { try { fake.Dispose(); } catch { } }
             }
 
-            Say("==== 合计失败 " + _fail + " 项 ====");
+            // 10. 内核定位：旧绝对路径失效后自动退回程序目录
+            //     现场就是"发布包解压到别处再运行，程序还去找旧目录的内核"。
+            Diag.T("st: 10 内核定位");
+            string appPipe = Path.Combine(AppSettings.AppDir, KernelLocator.ExeName);
+            bool appPipeCreated = false;
+            try
+            {
+                if (!File.Exists(appPipe))
+                {
+                    File.WriteAllBytes(appPipe, new byte[0]);   // 临时空文件占位，用完删掉
+                    appPipeCreated = true;
+                }
+                AppSettings stale = new AppSettings();
+                stale.PipelinePath = @"D:\旧的解压目录\VpnTray-1.1.0-win-x64\pipeline.exe";
+                KernelResolution r = KernelLocator.Resolve(stale);
+                Check("内核定位：旧绝对路径失效时退回程序目录",
+                    r.Found && string.Equals(r.Path, appPipe, StringComparison.OrdinalIgnoreCase),
+                    "path=" + r.Path + " 来源=" + r.SourceText);
+                Check("内核定位：回退命中时来源不是显式配置", r.Found && !r.Explicit, "来源=" + r.SourceText);
 
+                // 持久化：程序目录内部的路径存成相对路径，整个目录搬家后 ini 依然指得对
+                AppSettings keep = new AppSettings();
+                keep.PipelinePath = appPipe;
+                keep.Save();
+                string stored = "";
+                foreach (string ln in File.ReadAllLines(AppSettings.SettingsPath, Encoding.UTF8))
+                {
+                    if (ln.StartsWith("PipelinePath", StringComparison.OrdinalIgnoreCase))
+                    {
+                        int eq = ln.IndexOf('=');
+                        if (eq > 0) stored = ln.Substring(eq + 1).Trim();
+                    }
+                }
+                Check("内核路径落盘为相对路径", stored.Length > 0 &&
+                    string.Equals(stored, KernelLocator.ExeName, StringComparison.OrdinalIgnoreCase),
+                    "ini 里 PipelinePath = " + (stored.Length == 0 ? "（空）" : stored));
+            }
+            catch (Exception ex) { Check("内核定位：旧绝对路径失效时退回程序目录", false, ex.Message); }
+            finally
+            {
+                if (appPipeCreated) { try { File.Delete(appPipe); } catch { } }
+            }
+
+            // 11. 内核缺失 = 致命配置错误（不是网络类失败）
+            Diag.T("st: 11 致命失败分类");
+            CoreRunner core = null;
+            string emptyRoot = "";
+            try
+            {
+                emptyRoot = Path.Combine(Path.GetTempPath(), "vpntray-nokernel-" + Guid.NewGuid().ToString("N"));
+                Directory.CreateDirectory(emptyRoot);
+                AppSettings bare = new AppSettings();
+                bare.PipelinePath = Path.Combine(emptyRoot, "旧目录", "pipeline.exe");   // 故意不存在
+                bare.BindPort = 1088;
+                KernelResolution probe = KernelLocator.Resolve(bare, emptyRoot);
+                if (probe.Found)
+                {
+                    Say("[SKIP] 内核缺失用例 → 本机别处存在 pipeline.exe（" + probe.Path + "），构造不出缺失场景");
+                }
+                else
+                {
+                    core = new CoreRunner();
+                    core.StartAt(bare, emptyRoot);
+                    Check("内核缺失 → 失败分类为致命", core.LastFailureFatal, "err=" + core.LastError);
+                    Check("内核缺失 → 状态详情是短句", core.LastError == "缺少内核程序（pipeline.exe）", core.LastError);
+                    Check("内核缺失 → 状态进入 Error", core.State == ConnState.Error, "state=" + core.State);
+                    string g = string.Join(" | ", KernelLocator.Guidance(bare));
+                    Check("缺内核指引含三条出路",
+                        g.IndexOf("①") >= 0 && g.IndexOf("②") >= 0 && g.IndexOf("③") >= 0,
+                        g.Length > 90 ? g.Substring(0, 90) + "…" : g);
+                }
+            }
+            catch (Exception ex) { Check("内核缺失 → 失败分类为致命", false, ex.Message); }
+            finally
+            {
+                if (core != null) { try { core.Dispose(); } catch { } }
+                if (emptyRoot.Length > 0) { try { Directory.Delete(emptyRoot, true); } catch { } }
+            }
+
+            // 12. 重连策略：致命失败不排重连，网络类失败照旧重连
+            Check("重连策略：内核缺失不排重连", ReconnectPolicy.ShouldSchedule(true, false, 0, true) == false, "");
+            Check("重连策略：网络类失败仍重连", ReconnectPolicy.ShouldSchedule(true, false, 0, false), "");
+            Check("重连策略：用户手动断开不重连", ReconnectPolicy.ShouldSchedule(true, true, 0, false) == false, "");
+            Check("重连策略：满 3 次后停止", ReconnectPolicy.ShouldSchedule(true, false, ReconnectPolicy.MaxAttempts, false) == false, "");
+
+            Say("==== 合计失败 " + _fail + " 项 ====");
             try
             {
                 if (cfgBackup != null) File.WriteAllBytes(AppSettings.SettingsPath, cfgBackup);

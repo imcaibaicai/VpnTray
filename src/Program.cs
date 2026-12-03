@@ -21,12 +21,31 @@ namespace VpnTray
             bool openSettings = false;
             bool selftest = false;
             bool layouttest = false;
+            bool fetchKernel = false;
             for (int i = 0; i < args.Length; i++)
             {
                 if (string.Equals(args[i], "--autostart", StringComparison.OrdinalIgnoreCase)) autostart = true;
                 if (string.Equals(args[i], "--settings", StringComparison.OrdinalIgnoreCase)) openSettings = true;
                 if (string.Equals(args[i], "--selftest", StringComparison.OrdinalIgnoreCase)) selftest = true;
                 if (string.Equals(args[i], "--layouttest", StringComparison.OrdinalIgnoreCase)) layouttest = true;
+                if (string.Equals(args[i], "--fetch-kernel", StringComparison.OrdinalIgnoreCase)) fetchKernel = true;
+            }
+
+            // 排障/脚本用：不开界面，直接把内核拉到程序目录，结果打到标准输出
+            if (fetchKernel)
+            {
+                try { Console.OutputEncoding = new System.Text.UTF8Encoding(false); } catch { }
+                KernelFetchResult result;
+                try { result = KernelFetcher.Run(new Action<string, LogKind>(ConsoleLog)); }
+                catch (Exception ex)
+                {
+                    result = new KernelFetchResult();
+                    result.Message = "下载内核时出错：" + ex.Message;
+                }
+                Console.WriteLine(result.Message);
+                Console.Out.Flush();
+                Environment.ExitCode = (result.Ok || result.UsedFallback) ? 0 : 1;
+                return;
             }
 
             if (selftest)
@@ -99,6 +118,13 @@ namespace VpnTray
             try { LogFile.Append("[GUI] 致命异常: " + e.ExceptionObject, true); } catch { }
             try { ProxyManager.Restore(); } catch { }
         }
+
+        /// <summary>给命令行入口（--fetch-kernel）用的日志出口。</summary>
+        private static void ConsoleLog(string line, LogKind kind)
+        {
+            try { Console.WriteLine(line); } catch { }
+            try { LogFile.Append(line, true); } catch { }
+        }
     }
 
     internal sealed class TrayApp : ApplicationContext
@@ -117,6 +143,7 @@ namespace VpnTray
         private bool _proxyApplied;
         private bool _healWarned;
         private bool _shuttingDown;
+        private volatile bool _fetchingKernel;
 
         public AppSettings Settings { get { return _s; } }
         public MainForm Main { get { return _main; } }
@@ -372,6 +399,22 @@ namespace VpnTray
                 ShowSettings();
                 return;
             }
+
+            // 缺内核是配置问题：在这里就拦住，给出直达设置的引导，别让它变成"重连三次然后失败"
+            KernelResolution kernel = KernelLocator.Resolve(_s);
+            if (!kernel.Found)
+            {
+                ShowMain();
+                string[] guidance = KernelLocator.Guidance(_s);
+                for (int i = 0; i < guidance.Length; i++)
+                    _main.AppendLog("[GUI] " + guidance[i], LogKind.Warn);
+                bool go = Dialogs.Ask(_main,
+                    "还没找到内核程序 pipeline.exe，现在连不上。\n\n" +
+                    "点「确定」打开设置——「高级」页右边有「下载内核」按钮；点「取消」先留在主界面。");
+                if (go) ShowSettings();
+                return;
+            }
+
             _reconnectAttempt = 0;
             _reconnect.Stop();
             _main.SetState(ConnState.Connecting, "正在登录网关…");
@@ -442,8 +485,18 @@ namespace VpnTray
 
         private void ScheduleReconnect()
         {
-            if (!_s.AutoReconnect || _core.UserStopped) return;
-            if (_reconnectAttempt >= 3) return;
+            bool fatal = _core.LastFailureFatal;
+            if (!ReconnectPolicy.ShouldSchedule(_s.AutoReconnect, _core.UserStopped, _reconnectAttempt, fatal))
+            {
+                if (fatal && _s.AutoReconnect && !_core.UserStopped)
+                {
+                    // 内核缺失这类配置错误，5/10/15 秒重试永远不会成功，只会把真正的原因刷走
+                    _reconnectAttempt = 0;
+                    _reconnect.Stop();
+                    _main.AppendLog("[GUI] 这是配置问题，重试不会自动好转，已停止自动重连", LogKind.Warn);
+                }
+                return;
+            }
             _reconnectAttempt++;
             _reconnect.Interval = 5000 * _reconnectAttempt;
             _main.AppendLog("[GUI] " + (_reconnect.Interval / 1000) + " 秒后尝试第 " + _reconnectAttempt + " 次重连", LogKind.Warn);
@@ -456,6 +509,73 @@ namespace VpnTray
             if (_core.State == ConnState.Connected || _core.State == ConnState.Connecting) return;
             if (_core.UserStopped) return;
             _core.Start(_s);
+        }
+
+        // ───────────────────────── 下载内核
+        public bool FetchingKernel { get { return _fetchingKernel; } }
+
+        /// <summary>后台线程拉内核，UI 不冻结；成功后在 UI 线程重试连接一次。</summary>
+        public void FetchKernel()
+        {
+            if (_fetchingKernel)
+            {
+                if (_main != null) _main.AppendLog("[GUI] 内核正在下载，不用重复点", LogKind.Warn);
+                return;
+            }
+            _fetchingKernel = true;
+            if (_main != null) _main.AppendLog("[GUI] 开始从 GitHub 下载内核（pipeline.exe）…", LogKind.Info);
+
+            Thread th = new Thread(new ThreadStart(delegate
+            {
+                KernelFetchResult result = null;
+                try { result = KernelFetcher.Run(new Action<string, LogKind>(LogFromWorker)); }
+                catch (Exception ex)
+                {
+                    result = new KernelFetchResult();
+                    result.Message = "下载内核时出错：" + ex.Message;
+                    LogFromWorker("[GUI] " + result.Message, LogKind.Err);
+                }
+                finally { _fetchingKernel = false; }
+
+                KernelFetchResult done = result;
+                if (_main != null)
+                {
+                    try { _main.BeginInvoke(new Action(delegate { OnFetchDone(done); })); }
+                    catch { }
+                }
+            }));
+            th.IsBackground = true;
+            th.Name = "kernel-fetch";
+            th.Start();
+        }
+
+        /// <summary>后台线程写日志：文件直接写，界面走 BeginInvoke。</summary>
+        private void LogFromWorker(string line, LogKind kind)
+        {
+            try { LogFile.Append(line, _s.LogToFile); } catch { }
+            if (_main == null) return;
+            try { _main.BeginInvoke(new Action(delegate { _main.AppendLog(line, kind); })); }
+            catch { }
+        }
+
+        private void OnFetchDone(KernelFetchResult r)
+        {
+            if (r == null) return;
+            if (!r.Ok)
+            {
+                // 失败已由 KernelFetcher 写进日志（含回退说明），这里只补一句结论
+                _main.AppendLog("[GUI] 自动下载没有成功：" + r.Message, LogKind.Warn);
+                return;
+            }
+            _main.AppendLog("[GUI] " + r.Message, LogKind.Info);
+            if (!_s.Complete)
+            {
+                _main.AppendLog("[GUI] 内核已就位，但账号还没填全，填好后再点连接", LogKind.Warn);
+                return;
+            }
+            if (_core.State == ConnState.Connected || _core.State == ConnState.Connecting) return;
+            _main.AppendLog("[GUI] 内核已就位，自动重试连接一次", LogKind.Info);
+            Connect();
         }
 
         // ───────────────────────── 系统代理
@@ -650,6 +770,23 @@ namespace VpnTray
             RestoreProxy();
             try { if (_tray != null) { _tray.Visible = false; _tray.Dispose(); } } catch { }
             try { _s.Save(); } catch { }
+        }
+    }
+
+    /// <summary>
+    /// 重连策略：只按状态决定，不碰界面，便于自检直接验。
+    /// 内核缺失（fatal）属于配置错误，重试永远不会成功，因此一律不排。
+    /// </summary>
+    internal static class ReconnectPolicy
+    {
+        public const int MaxAttempts = 3;
+
+        public static bool ShouldSchedule(bool autoReconnect, bool userStopped, int attempt, bool lastFailureFatal)
+        {
+            if (!autoReconnect) return false;
+            if (userStopped) return false;
+            if (lastFailureFatal) return false;
+            return attempt < MaxAttempts;
         }
     }
 }

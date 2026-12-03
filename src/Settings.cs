@@ -154,8 +154,9 @@ namespace VpnTray
             s.PipelinePath = f.Get("PipelinePath", "");
             s.NotifyState = f.GetBool("NotifyState", true);
             s.LogToFile = f.GetBool("LogToFile", true);
-            if (string.IsNullOrEmpty(s.PipelinePath))
-                s.PipelinePath = System.IO.Path.Combine(AppDir, "pipeline.exe");
+            // 空 = 自动探测（由 KernelLocator 按候选顺序找，不再写死程序目录的绝对路径）。
+            // 存相对路径时是"相对程序目录"，整体搬家后仍然有效，这里拼回绝对路径。
+            s.PipelinePath = NormalizePipelinePath(s.PipelinePath);
             return s;
         }
 
@@ -177,11 +178,45 @@ namespace VpnTray
             f.SetBool("AutoReconnect", AutoReconnect);
             f.SetBool("CloseToTray", CloseToTray);
             f.Set("ThemeName", ThemeName);
-            f.Set("PipelinePath", PipelinePath);
+            f.Set("PipelinePath", ToStoredPipelinePath(PipelinePath));
             f.SetBool("NotifyState", NotifyState);
             f.SetBool("LogToFile", LogToFile);
             f.Save();
             TryPersistPassword();
+        }
+
+        /// <summary>
+        /// 落盘用：落在程序目录内部的路径改存相对路径（pipeline.exe / kernel\pipeline.exe），
+        /// 这样整个目录搬到别处、换台机器，ini 里的值依然指得对。
+        /// </summary>
+        private static string ToStoredPipelinePath(string abs)
+        {
+            if (string.IsNullOrEmpty(abs)) return "";
+            try
+            {
+                if (!System.IO.Path.IsPathRooted(abs)) return abs;
+                string root = System.IO.Path.GetFullPath(AppDir);
+                string full = System.IO.Path.GetFullPath(abs);
+                if (!root.EndsWith("\\")) root += "\\";
+                if (full.StartsWith(root, StringComparison.OrdinalIgnoreCase))
+                    return full.Substring(root.Length);
+                return full;
+            }
+            catch { return abs; }
+        }
+
+        /// <summary>读盘用：相对路径按程序目录展开；绝对路径原样保留（可能已失效，交给 KernelLocator 判存在）。</summary>
+        private static string NormalizePipelinePath(string raw)
+        {
+            if (string.IsNullOrEmpty(raw)) return "";
+            raw = raw.Trim();
+            if (raw.Length == 0) return "";
+            try
+            {
+                if (System.IO.Path.IsPathRooted(raw)) return raw;
+                return System.IO.Path.GetFullPath(System.IO.Path.Combine(AppDir, raw));
+            }
+            catch { return raw; }
         }
 
         private void TryPersistPassword()

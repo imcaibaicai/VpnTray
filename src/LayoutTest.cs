@@ -63,6 +63,27 @@ namespace VpnTray
                     Shot(f, Path.Combine(dir, "layout-" + sz[0] + "x" + sz[1] + ".png"));
                 }
 
+                // 设置窗：高级页新增「下载内核」按钮后，仍须在页内且不压住内核路径输入框
+                using (SettingsForm sf = new SettingsForm(app))
+                {
+                    sf.Show();
+                    Application.DoEvents();
+                    Button fetch = sf.BtnFetchKernel;
+                    TextBox pipe = sf.TxtPipeline;
+                    Control page = fetch.Parent;
+                    Say("---- 设置窗 · 高级页 ----");
+                    Say("[INFO] 页=" + page.ClientSize.Width + "x" + page.ClientSize.Height +
+                        " 下载按钮=" + fetch.Bounds + " 路径框=" + pipe.Bounds);
+                    Check("设置窗：下载内核按钮在页内",
+                        fetch.Left >= 0 && fetch.Top >= 0 &&
+                        fetch.Right <= page.ClientSize.Width && fetch.Bottom <= page.ClientSize.Height,
+                        "btn=" + fetch.Bounds + " 页=" + page.ClientSize.Width + "x" + page.ClientSize.Height);
+                    Check("设置窗：下载内核按钮不压路径框", !fetch.Bounds.IntersectsWith(pipe.Bounds),
+                        "btn=" + fetch.Bounds + " txt=" + pipe.Bounds);
+                    Check("设置窗：下载内核按钮有文案且可用",
+                        !string.IsNullOrEmpty(fetch.Text) && fetch.Enabled, "text=" + fetch.Text);
+                }
+
                 // 最小尺寸：MinimumSize 应当不小于设计尺寸，且把窗口程序化缩到更小时应被夹住
                 Size minBefore = f.MinimumSize;
                 bool minOk = minBefore.Width >= Ui.S(420) && minBefore.Height >= Ui.S(592);

@@ -1,16 +1,37 @@
 # 校园 VPN（托盘版）
 
-当前版本 **1.1.0**。把开源的 Rust 内核 [SHIEP-Pipeline](https://github.com/Yan233th/SHIEP-Pipeline)（v3.0.0，Windows x64）包了一层轻量原生 GUI：
+当前版本 **1.1.1**。把开源的 Rust 内核 [SHIEP-Pipeline](https://github.com/Yan233th/SHIEP-Pipeline)（v3.0.0，Windows x64）包了一层轻量原生 GUI：
 常量级开销、无 Electron、无运行时依赖、不装驱动、不改系统路由、不需要管理员权限。
 
 ## 快速开始
 
 ```powershell
-# 1. 从本仓库 Release 下载 VpnTray-1.1.0-win-x64.zip 解压（里面只有 GUI，不含内核）
-# 2. 拉取内核（AGPL-3.0，不随本仓库分发）
+# 1. 从本仓库 Release 下载 VpnTray-1.1.1-win-x64.zip 解压（里面只有 GUI，不含内核）
+# 2. 内核（AGPL-3.0，不随本仓库分发）：1.1.1 起不必手动跑脚本——
+#    双击 VpnTray.exe，缺内核时点「设置 → 高级 → 下载内核」即可；
+#    仍想用命令行/离线包，解压目录里的 fetch-kernel.ps1 照旧可用：
 powershell -NoProfile -ExecutionPolicy Bypass -File fetch-kernel.ps1
 # 3. 双击 VpnTray.exe，在设置里填账号密码，点连接
 ```
+
+## 更新日志
+
+### 1.1.1 —— 内核不再需要手工摆放
+
+三处修复：
+
+1. **内核路径不再写死绝对路径。** 以前 `settings.ini` 里会存 `D:\…\VpnTray\pipeline.exe` 这样的绝对路径，整个目录一搬走、或换台机器重新解压，就连不上。现在落在程序目录内部的路径以**相对形式**落盘（`pipeline.exe`、`kernel\pipeline.exe`），搬目录、换机器都还能对上；读盘时按程序目录展开回绝对路径，目录外的路径仍按绝对路径原样保存。
+2. **按六条候选顺序自动探测。** 设置里指定的路径（要求文件真实存在）→ 程序目录 → 程序目录的子目录（`kernel`／`bin`／`core`／`dist`）→ 向上两级目录 → 数据目录（`%APPDATA%\VpnTray` 及其 `kernel`）→ 系统 `PATH`。旧 ini 里的失效绝对路径不再成为唯一答案；命中非显式候选时，日志会补一行「已定位（来源）」。
+3. **缺内核判为致命配置错误，不再做无意义重连。** 以前内核不在会被当成普通网络失败，照 5/10/15 秒退避重连三次，白等还要人猜。现在直接归为配置问题：不排自动重连，日志里给三条出路——设置 →「高级」→「下载内核」、在程序目录运行 `fetch-kernel.ps1`、或手工指定内核路径。
+
+配套新增：设置页「高级」右侧的 **「下载内核」** 一键按钮。它会读上游 `Yan233th/SHIEP-Pipeline` 的最新 Release，挑名字同时含 `windows` 与 `x64` 的 `.exe` 资产下载到程序目录并校验非空；下载失败时依次回退到程序目录里的 `fetch-kernel.ps1`、再用浏览器打开 Release 页面。
+
+**下载与安装**：1.1.1 起解压 zip 后可以直接双击 `VpnTray.exe`，缺内核就点「下载内核」，不必再手动执行 `fetch-kernel.ps1`。脚本仍随包分发，供命令行、离线或自建镜像场景使用。
+
+### 1.1.0
+
+- 窗口可自由缩放（最小 420x592，DPI 自适应），日志面板跟着变长。
+- 新增 `--layouttest` 布局自检：按四个尺寸摆一遍主界面，校验控件不越界、不重叠、日志面板吃满宽度，并留下 `layout-*.png` 供肉眼确认。
 
 ## 功能
 
@@ -87,7 +108,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File fetch-kernel.ps1
 | 启动与外观 | 自启后自动连接 | 想让开机即连就勾上 |
 | 启动与外观 | 关闭窗口时 | 最小化到托盘（默认）/ 退出程序 |
 | 启动与外观 | 主题 | 浅色 / 深色 / 跟随系统 |
-| 高级 | 内核路径 | 默认程序同目录的 `pipeline.exe` |
+| 高级 | 内核路径 | 留空＝自动按六条候选探测；右侧「下载内核」可一键从上游拉取 |
 | 高级 | 日志/数据目录、清除密码 | 排错用 |
 
 ## 排错
@@ -122,7 +143,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File build.ps1
 # https://github.com/Yan233th/SHIEP-Pipeline/releases
 ```
 
-源码在 `src\`：`Program.cs`（托盘与状态机总控）、`MainForm.cs`（主界面与可缩放布局）、`SettingsForm.cs`、`CoreRunner.cs`（内核进程与日志/状态）、`Bridge.cs`（协议前门）、`Native.cs`（系统代理、自启、Job 对象）、`Settings.cs`（配置与 DPAPI）、`Theme.cs`、`SelfTest.cs`、`LayoutTest.cs`、`Version.cs`、`Ui.cs`、`Diag.cs`。
+源码在 `src\`：`Program.cs`（托盘与状态机总控）、`MainForm.cs`（主界面与可缩放布局）、`SettingsForm.cs`、`CoreRunner.cs`（内核进程与日志/状态）、`Bridge.cs`（协议前门）、`Native.cs`（系统代理、自启、Job 对象）、`Settings.cs`（配置与 DPAPI）、`KernelLocator.cs`（内核六条候选探测）、`KernelFetcher.cs`（从上游 Release 下载内核与回退）、`Theme.cs`、`SelfTest.cs`、`LayoutTest.cs`、`Version.cs`、`Ui.cs`、`Diag.cs`。
 
 ## 许可证
 

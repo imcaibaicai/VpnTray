@@ -40,6 +40,10 @@ namespace VpnTray
 
         // 高级
         private TextBox _txtPipeline;
+        private Label _lblKernelHint;
+        private Button _btnFetchKernel;
+        private Timer _pipelinePoll;
+        private bool _pipelineAuto = true;
         private CheckBox _chkLogFile;
         private TextBox _txtArgs;
 
@@ -54,6 +58,12 @@ namespace VpnTray
             LoadFrom(_app.Settings);
             ApplyTheme();
         }
+
+        // 给布局自检（--layouttest）读几何用
+        internal Button BtnFetchKernel { get { return _btnFetchKernel; } }
+        internal TextBox TxtPipeline { get { return _txtPipeline; } }
+        internal Label LblKernelHint { get { return _lblKernelHint; } }
+        internal TabControl Tabs { get { return _tabs; } }
 
         private void BuildUi()
         {
@@ -180,15 +190,35 @@ namespace VpnTray
             // ── 高级
             y = 18;
             AddLabel(p4, "内核路径", 16, y);
-            _txtPipeline = AddText(p4, 120, y - 3, 250);
+            _txtPipeline = AddText(p4, 120, y - 3, 168);
+            _txtPipeline.TextChanged += OnPipelineTextChanged;
             Button browse = new Button();
             browse.Text = "浏览";
             browse.Font = Ui.F(9f, FontStyle.Regular);
-            browse.Bounds = Ui.R(378, y - 3, 52, 26);
+            browse.Bounds = Ui.R(294, y - 3, 52, 26);
             browse.FlatStyle = FlatStyle.Flat;
             browse.Click += delegate { BrowsePipeline(); };
             p4.Controls.Add(browse);
-            y += 38;
+
+            _btnFetchKernel = new Button();
+            _btnFetchKernel.Text = "下载内核";
+            _btnFetchKernel.Font = Ui.F(9f, FontStyle.Regular);
+            _btnFetchKernel.Bounds = Ui.R(354, y - 3, 78, 26);
+            _btnFetchKernel.FlatStyle = FlatStyle.Flat;
+            _btnFetchKernel.Cursor = Cursors.Hand;
+            _btnFetchKernel.Click += delegate { FetchKernel(); };
+            p4.Controls.Add(_btnFetchKernel);
+
+            y += 30;
+            _lblKernelHint = new Label();
+            _lblKernelHint.Font = Ui.F(8f, FontStyle.Regular);
+            _lblKernelHint.AutoSize = false;
+            _lblKernelHint.AutoEllipsis = true;
+            _lblKernelHint.Bounds = Ui.R(120, y, 310, 18);
+            _lblKernelHint.Tag = "hint";
+            p4.Controls.Add(_lblKernelHint);
+
+            y += 24;
             _chkLogFile = AddCheck(p4, "把日志同时写入文件", 16, y);
             y += 34;
             AddLabel(p4, "内核参数", 16, y);
@@ -250,6 +280,11 @@ namespace VpnTray
 
             // 回车不冒泡
             AcceptButton = null;
+
+            // 下载内核后由它轮询文件是否落地
+            _pipelinePoll = new Timer();
+            _pipelinePoll.Interval = 1500;
+            _pipelinePoll.Tick += OnPipelinePoll;
 
             ResumeLayout(false);
         }
@@ -329,7 +364,7 @@ namespace VpnTray
             _cmbCloseMode.SelectedIndex = s.CloseToTray ? 0 : 1;
             _cmbTheme.SelectedIndex = s.ThemeName == "dark" ? 1 : (s.ThemeName == "system" ? 2 : 0);
             _chkNotify.Checked = s.NotifyState;
-            _txtPipeline.Text = s.PipelinePath;
+            RefreshPipelineField(s);
             _chkLogFile.Checked = s.LogToFile;
             SyncAutoStartEnabled();
             RefreshProxyLabel();
@@ -354,7 +389,39 @@ namespace VpnTray
         private void RefreshArgsPreview()
         {
             AppSettings tmp = BuildFromUi();
-            _txtArgs.Text = Path.GetFileName(tmp.PipelinePath) + " " + tmp.BuildArguments();
+            string exe = KernelLocator.ExeName;
+            KernelResolution r = KernelLocator.Resolve(tmp);
+            if (r.Found)
+            {
+                try { exe = Path.GetFileName(r.Path); } catch { }
+            }
+            _txtArgs.Text = exe + " " + tmp.BuildArguments();
+        }
+
+        /// <summary>
+        /// 内核路径那一行显示"实际会被用到的路径"：显式配置有效就显示它，否则显示自动探测结果，
+        /// 一个都没找到就留空（绝不显示已经失效的旧绝对路径）。
+        /// </summary>
+        private void RefreshPipelineField(AppSettings s)
+        {
+            KernelResolution r = KernelLocator.Resolve(s);
+            bool explicitOk = !string.IsNullOrEmpty(s.PipelinePath) && File.Exists(s.PipelinePath);
+            _pipelineAuto = !explicitOk;
+            if (explicitOk)
+            {
+                _txtPipeline.Text = s.PipelinePath;
+                _lblKernelHint.Text = "使用设置里指定的路径";
+            }
+            else if (r.Found)
+            {
+                _txtPipeline.Text = r.Path;
+                _lblKernelHint.Text = "自动探测到（来源：" + r.SourceText + "），留空即自动";
+            }
+            else
+            {
+                _txtPipeline.Text = "";
+                _lblKernelHint.Text = "没找到内核：点右边「下载内核」，或在程序目录运行 fetch-kernel.ps1";
+            }
         }
 
         private void BrowsePipeline()
@@ -368,8 +435,65 @@ namespace VpnTray
                 {
                     try { d.InitialDirectory = Path.GetDirectoryName(cur); } catch { }
                 }
-                if (d.ShowDialog(this) == DialogResult.OK) _txtPipeline.Text = d.FileName;
+                if (d.ShowDialog(this) == DialogResult.OK)
+                {
+                    _txtPipeline.Text = d.FileName;
+                    _pipelineAuto = false;
+                    _lblKernelHint.Text = "使用设置里指定的路径";
+                }
             }
+        }
+
+        /// <summary>
+        /// 手工改过路径框就按"显式配置"处理，否则用户手敲的路径会在保存时被当成"自动"丢掉。
+        /// 判据是文本是否等于自动探测结果，所以「浏览」和后台下载回填也不会被误判成手填。
+        /// </summary>
+        private void OnPipelineTextChanged(object sender, EventArgs e)
+        {
+            AppSettings probe = new AppSettings();
+            probe.PipelinePath = "";
+            KernelResolution r = KernelLocator.Resolve(probe);
+            string text = _txtPipeline.Text.Trim();
+            _pipelineAuto = !(r.Found && string.Equals(text, r.Path, StringComparison.OrdinalIgnoreCase));
+        }
+
+        /// <summary>后台下载内核：真正的网络与回退都在 KernelFetcher 里，这里只负责触发与提示。</summary>
+        private void FetchKernel()
+        {
+            if (Dialogs.Ask(this, "从 GitHub 下载官方内核（pipeline.exe）到程序目录？\n\n下载在后台进行，主界面日志里能看到进度；完成后会自动重试连接一次。"))
+            {
+                _app.FetchKernel();
+                _lblKernelHint.Text = "正在后台下载内核，完成后这里会自动更新…";
+                StartPipelinePoll();
+            }
+        }
+
+        private void StartPipelinePoll()
+        {
+            if (_pipelinePoll != null && !_pipelinePoll.Enabled) _pipelinePoll.Start();
+        }
+
+        private void OnPipelinePoll(object sender, EventArgs e)
+        {
+            string appPipe = Path.Combine(AppSettings.AppDir, KernelLocator.ExeName);
+            if (!File.Exists(appPipe)) return;
+            StopPipelinePoll();
+            _txtPipeline.Text = appPipe;
+            _pipelineAuto = true;
+            _lblKernelHint.Text = "已就位（自动探测），点「保存」后生效";
+            RefreshArgsPreview();
+        }
+
+        private void StopPipelinePoll()
+        {
+            if (_pipelinePoll != null) _pipelinePoll.Stop();
+        }
+
+        protected override void OnFormClosed(FormClosedEventArgs e)
+        {
+            StopPipelinePoll();
+            if (_pipelinePoll != null) { try { _pipelinePoll.Dispose(); } catch { } _pipelinePoll = null; }
+            base.OnFormClosed(e);
         }
 
         private void ClearPassword()
@@ -445,7 +569,8 @@ namespace VpnTray
             s.CloseToTray = _cmbCloseMode.SelectedIndex == 0;
             s.ThemeName = _cmbTheme.SelectedIndex == 1 ? "dark" : (_cmbTheme.SelectedIndex == 2 ? "system" : "light");
             s.NotifyState = _chkNotify.Checked;
-            s.PipelinePath = _txtPipeline.Text.Trim();
+            // 自动探测时存空值：ini 里不留绝对路径，整体搬家后依然有效
+            s.PipelinePath = _pipelineAuto ? "" : _txtPipeline.Text.Trim();
             s.LogToFile = _chkLogFile.Checked;
             return s;
         }
@@ -475,7 +600,10 @@ namespace VpnTray
                 _tabs.SelectedIndex = 0;
                 return;
             }
-            if (!File.Exists(s.PipelinePath) && !Dialogs.Ask(this, "内核程序不存在：\n" + s.PipelinePath + "\n\n仍然保存？"))
+            bool kernelOk = _pipelineAuto ? KernelLocator.Resolve(s).Found : File.Exists(s.PipelinePath);
+            if (!kernelOk && !Dialogs.Ask(this,
+                    "还没找到内核程序 pipeline.exe。\n\n" +
+                    "保存后可以点「高级」页右边的「下载内核」，或在程序目录运行 fetch-kernel.ps1。\n\n仍然保存？"))
                 return;
 
             _app.ApplySettings(s);
